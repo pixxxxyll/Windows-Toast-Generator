@@ -1,1150 +1,949 @@
 """
-ToastGeneratorReal
-==========================================
-Buy me a big mac
+ToastGeneratorReal - build and send Windows toast notifications.
+
+Install:  pip install PySide6-Fluent-Widgets windows-toasts pillow
+Run:      python TOASTGEN.py
+
+Optional files next to this script:
+  icon.ico                  taskbar / app icon
+  notification10_blank.svg  preview card background on Windows 10
+  notification11_blank.svg  preview card background on Windows 11
 """
 
-import ctypes
 import json
-import os
-import re
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
+from pathlib import Path
 
-from PyQt5.QtCore import Qt, QPoint, QRect, pyqtSignal, QUrl
-from PyQt5.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPen, QBrush, QPixmap, QCursor, QIcon, QDesktopServices
-from PyQt5.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QDialog,
-    QTabWidget, QStatusBar,
-    QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
-    QLabel, QLineEdit, QTextEdit, QComboBox, QCheckBox,
-    QRadioButton, QButtonGroup, QPushButton, QFileDialog,
-    QMessageBox, QFrame, QGroupBox, QSizePolicy,
+from PIL import Image, ImageDraw
+from PySide6.QtCore import QObject, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout,
+    QPushButton, QVBoxLayout, QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon as FIF,
+    FluentWindow, InfoBar, InfoBarPosition, LineEdit, NavigationItemPosition,
+    PrimaryPushButton, PushButton, ScrollArea, StrongBodyLabel, TextEdit, Theme,
+    TitleLabel, setTheme,
+)
+from windows_toasts import (
+    InteractableWindowsToaster, Toast, ToastButton, ToastDisplayImage, ToastImagePosition,
 )
 
-def resources_path(relative_path):
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
-
-
-BUILD_MIN = 10240
-
-def _windows_build() -> int:
-    return sys.getwindowsversion().build
-
-def _check_build() -> None:
-    b = _windows_build()
-    if b < BUILD_MIN:
-        app = QApplication.instance() or QApplication(sys.argv)
-        QMessageBox.critical(
-            None, "Unsupported OS",
-            f"Unsupported Windows build {b}.\n"
-            f"ToastGeneratorReal requires build {BUILD_MIN} or newer.",
-        )
-        sys.exit(1)
-
-try:
-    from windows_toasts import (
-        InteractableWindowsToaster, Toast, ToastActivatedEventArgs,
-        ToastButton, ToastDisplayImage, ToastImagePosition, ToastInputTextBox,
-    )
-    _POS = {
-        "Inline":  ToastImagePosition.Inline,
-        "Hero":    ToastImagePosition.Hero,
-        "AppLogo": ToastImagePosition.AppLogo,
-    }
-except Exception as _e:
-    raise SystemExit(
-        f"windows-toasts not available: {_e}\npip install windows-toasts"
-    ) from _e
-
-
 DEFAULT_APP_NAME = "Command Prompt"
-DEFAULT_APP_ID   = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe"
-WINDOW_TITLE     = "ToastGeneratorReal"
+DEFAULT_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe"
+MIN_BUILD = 10240          # Windows 10 1507 and newer
+WIN11_BUILD = 22000        # First Windows 11 build
+HERO_SIZE = (728, 360)     # Hero banner at 200% scale (364x180 at 100%)
+LOGO_SIZE = 96             # App logo at 200% scale (48x48 at 100%)
+MIN_CROP = 24              # Smallest crop frame, in image pixels
+ICON_PATH = Path(__file__).with_name("icon.ico")
+BG_SVG_WIN10 = Path(__file__).with_name("notification10_blank.svg")
+BG_SVG_WIN11 = Path(__file__).with_name("notification11_blank.svg")
+OUT_DIR = Path(tempfile.gettempdir()) / "ToastGeneratorReal"
 
-IMAGE_TYPE_OPTIONS = [
-    ("No image",     "none"),
-    ("Inline image", "Inline"),
-    ("Hero image",   "Hero"),
-    ("App logo",     "AppLogo"),
-]
-IMAGE_TYPE_LABELS = [lbl for lbl, _ in IMAGE_TYPE_OPTIONS]
-
-
-HERO_W     = 364
-HERO_H     = 180
-HERO_RATIO = HERO_W / HERO_H
-
-TOAST_PRESETS = {
-    "Custom (no preset)": {},
-    " Mail": {
-        "title": "Kasane Teto",
-        "body":  "Yo twin its teto lets collab",
-        "btn1":  "Reply",
-        "btn2":  "Mark as read",
-    },
-    "Alarm": {
-        "title": "cze phonk time",
-        "body":  "Rise and shine",
-        "btn1":  "Dismiss",
-        "btn2":  "Snooze 10 min",
-    },
-    " System Alert": {
-        "title": "albania virus",
-        "body":  "we are deleting system32",
-        "btn1":  "okay",
-        "btn2":  "burger",
-    },
-    "Calendar Event": {
-        "title": "CzE phonk release in 15 mins",
-        "body":  "be there early",
-        "btn1":  "Join",
-        "btn2":  "Snooze",
-    },
+# Internal kind -> dropdown label. Both logo kinds go into the app-logo slot of the toast.
+IMAGE_KINDS = ["none", "Inline", "Hero", "AppLogoCircle", "AppLogoSquare"]
+IMAGE_LABELS = ["No image", "Inline image", "Hero image", "App logo (circle)", "App logo (square)"]
+POSITIONS = {
+    "Inline": ToastImagePosition.Inline,
+    "Hero": ToastImagePosition.Hero,
+    "AppLogoCircle": ToastImagePosition.AppLogo,
+    "AppLogoSquare": ToastImagePosition.AppLogo,
 }
 
-WIN2K_QSS = """
-QWidget {
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-    color: #000000;
-    background-color: #D4D0C8;
-}
+PS_COMMAND = (
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+    "Get-StartApps | Sort-Object Name | Select-Object Name, AppID | ConvertTo-Json -Depth 2"
+)
 
-QMainWindow, QDialog {
-    background-color: #D4D0C8;
-}
 
-QTabWidget::pane {
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    background-color: #D4D0C8;
-    top: -1px;
-}
-QTabBar::tab {
-    background-color: #C8C4BC;
-    color: #000000;
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    padding: 3px 12px;
-    margin-right: 2px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QTabBar::tab:selected {
-    background-color: #D4D0C8;
-    font-weight: bold;
-    border-bottom: 1px solid #D4D0C8;
-    padding-bottom: 4px;
-}
-QTabBar::tab:hover:!selected {
-    background-color: #DDD9D0;
-}
+def preview_background_svg():
+    """The preview card background that matches this Windows version."""
+    if sys.getwindowsversion().build >= WIN11_BUILD:
+        return BG_SVG_WIN11
+    return BG_SVG_WIN10
 
-QScrollArea {
-    border: none;
-    background-color: #D4D0C8;
-}
-QScrollBar:vertical {
-    background: #D4D0C8;
-    width: 17px;
-    border: 1px solid #808080;
-}
-QScrollBar::handle:vertical {
-    background-color: #C8C4BC;
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    min-height: 20px;
-}
-QScrollBar::handle:vertical:hover {
-    background-color: #D8D4CC;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    background: #D4D0C8;
-    height: 17px;
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    subcontrol-origin: margin;
-}
 
-QGroupBox {
-    border: 2px solid;
-    border-color: #808080 #FFFFFF #FFFFFF #808080;
-    background-color: #D4D0C8;
-    margin-top: 0px;
-    padding: 8px 6px 6px 6px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-    font-weight: bold;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    padding: 0 4px;
-    background-color: #D4D0C8;
-}
+def is_logo(kind):
+    return kind in ("AppLogoCircle", "AppLogoSquare")
 
-QLabel {
-    background: transparent;
-    color: #000000;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
 
-QLineEdit {
-    background-color: #FFFFFF;
-    color: #000000;
-    border: 2px solid;
-    border-color: #808080 #DFDFDF #DFDFDF #808080;
-    padding: 1px 3px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-    selection-background-color: #000080;
-    selection-color: #FFFFFF;
-}
-QLineEdit:focus {
-    border-color: #000080 #DFDFDF #DFDFDF #000080;
-}
-QLineEdit:disabled {
-    background-color: #D4D0C8;
-    color: #808080;
-}
+def is_crop_kind(kind):
+    return kind == "Hero" or is_logo(kind)
 
-QTextEdit {
-    background-color: #FFFFFF;
-    color: #000000;
-    border: 2px solid;
-    border-color: #808080 #DFDFDF #DFDFDF #808080;
-    padding: 2px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-    selection-background-color: #000080;
-    selection-color: #FFFFFF;
-}
-QTextEdit:focus {
-    border-color: #000080 #DFDFDF #DFDFDF #000080;
-}
 
-QComboBox {
-    background-color: #FFFFFF;
-    color: #000000;
-    border: 2px solid;
-    border-color: #808080 #DFDFDF #DFDFDF #808080;
-    padding: 1px 3px;
-    min-height: 20px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-    selection-background-color: #000080;
-    selection-color: #FFFFFF;
-}
-QComboBox::drop-down {
-    width: 17px;
-    border-left: 2px solid;
-    border-color: #808080 #DFDFDF #DFDFDF #808080;
-    background-color: #D4D0C8;
-}
-QComboBox::drop-down:hover {
-    background-color: #C0BCBA;
-}
-QComboBox::down-arrow {
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid #000000;
-}
-QComboBox QAbstractItemView {
-    background-color: #FFFFFF;
-    color: #000000;
-    border: 2px solid #808080;
-    selection-background-color: #000080;
-    selection-color: #FFFFFF;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-
-QPushButton {
-    background-color: #D4D0C8;
-    color: #000000;
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    outline: 1px solid #D4D0C8;
-    padding: 3px 12px;
-    min-height: 21px;
-    min-width: 70px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QPushButton:hover {
-    background-color: #E0DCD0;
-}
-QPushButton:pressed {
-    border-color: #808080 #FFFFFF #FFFFFF #808080;
-    padding-top: 4px;
-    padding-left: 13px;
-}
-QPushButton:focus {
-    outline: 1px dotted #000000;
-}
-QPushButton:disabled {
-    color: #808080;
-    border-color: #DFDFDF #808080 #808080 #DFDFDF;
-}
-
-QPushButton#send_btn {
-    background-color: #D4D0C8;
-    color: #000000;
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    font-weight: bold;
-    font-size: 12px;
-    min-height: 26px;
-    min-width: 200px;
-    padding: 4px 28px;
-}
-QPushButton#send_btn:hover {
-    background-color: #E0DCD0;
-}
-QPushButton#send_btn:pressed {
-    border-color: #808080 #FFFFFF #FFFFFF #808080;
-    padding-top: 5px;
-    padding-left: 29px;
-}
-
-/* Link buttons */
-QPushButton#link_btn {
-    background-color: #D4D0C8;
-    border: 2px solid;
-    border-color: #FFFFFF #808080 #808080 #FFFFFF;
-    min-height: 22px;
-    min-width: 90px;
-    padding: 3px 10px;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QPushButton#link_btn:hover {
-    background-color: #E0DCD0;
-}
-QPushButton#link_btn:pressed {
-    border-color: #808080 #FFFFFF #FFFFFF #808080;
-}
-
-/* ── CheckBox ── */
-QCheckBox {
-    spacing: 5px;
-    background: transparent;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QCheckBox::indicator {
-    width: 13px;
-    height: 13px;
-    border: 2px solid;
-    border-color: #808080 #DFDFDF #DFDFDF #808080;
-    background-color: #FFFFFF;
-}
-QCheckBox::indicator:hover {
-    background-color: #F0EFEA;
-}
-QCheckBox::indicator:checked {
-    background-color: #000080;
-    border-color: #404040 #DFDFDF #DFDFDF #404040;
-}
-QCheckBox:disabled { color: #808080; }
-
-/* ── RadioButton ── */
-QRadioButton {
-    spacing: 5px;
-    background: transparent;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QRadioButton::indicator {
-    width: 13px;
-    height: 13px;
-    border: 2px solid;
-    border-color: #808080 #DFDFDF #DFDFDF #808080;
-    border-radius: 7px;
-    background-color: #FFFFFF;
-}
-QRadioButton::indicator:checked {
-    background-color: #000080;
-    border-color: #404040;
-}
-
-/* ── Separator ── */
-QFrame[frameShape="4"],
-QFrame[frameShape="5"] {
-    color: #808080;
-    background: #808080;
-}
-
-/* ── StatusBar ── */
-QStatusBar {
-    background-color: #D4D0C8;
-    color: #000000;
-    border-top: 2px solid;
-    border-color: #808080 #FFFFFF #FFFFFF #808080;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QStatusBar::item { border: none; }
-
-/* ── MessageBox ── */
-QMessageBox {
-    background-color: #D4D0C8;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-}
-QMessageBox QLabel { color: #000000; }
-
-/* ── ToolTip ── */
-QToolTip {
-    background-color: #FFFFE1;
-    color: #000000;
-    border: 1px solid #000000;
-    font-family: "Tahoma", "Arial";
-    font-size: 11px;
-    padding: 2px 4px;
-}
-"""
-
-def load_start_apps() -> list[dict]:
-    cmd = [
-        "powershell", "-NoProfile", "-Command",
-        "Get-StartApps | Sort-Object Name | "
-        "Select-Object Name, AppID | ConvertTo-Json -Depth 2",
-    ]
+def load_start_apps():
+    """Installed apps as the Start menu sees them: [{'Name': ..., 'AppID': ...}, ...]."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           check=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return [{"Name": DEFAULT_APP_NAME, "AppID": DEFAULT_APP_ID}]
-
-    payload = r.stdout.strip()
-    if not payload:
-        return [{"Name": DEFAULT_APP_NAME, "AppID": DEFAULT_APP_ID}]
-    try:
-        data = json.loads(payload)
-    except json.JSONDecodeError:
-        return [{"Name": DEFAULT_APP_NAME, "AppID": DEFAULT_APP_ID}]
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", PS_COMMAND],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        raw = result.stdout.strip()
+        data = json.loads(raw) if raw else []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        data = []
 
     if isinstance(data, dict):
         data = [data]
+    if not isinstance(data, list):
+        data = []
 
-    apps = [
-        {"Name": str(i.get("Name", "")).strip(),
-         "AppID": str(i.get("AppID", "")).strip()}
-        for i in data
-        if str(i.get("Name", "")).strip() and str(i.get("AppID", "")).strip()
-    ]
+    apps = []
+    for item in data:
+        if isinstance(item, dict):
+            name = str(item.get("Name", "")).strip()
+            app_id = str(item.get("AppID", "")).strip()
+            if name and app_id:
+                apps.append({"Name": name, "AppID": app_id})
+
+    apps.sort(key=lambda app: app["Name"].casefold())
     return apps or [{"Name": DEFAULT_APP_NAME, "AppID": DEFAULT_APP_ID}]
 
-def _section_label(text: str) -> QLabel:
-    lbl = QLabel(text)
-    f = lbl.font()
-    f.setBold(True)
-    lbl.setFont(f)
-    return lbl
 
-def _separator() -> QFrame:
-    line = QFrame()
-    line.setFrameShape(QFrame.Shape.HLine)
-    line.setFrameShadow(QFrame.Shadow.Sunken)
-    return line
+def center_crop(img, width, height):
+    """Crop to the target aspect ratio around the middle, then resize."""
+    target_ratio = width / height
+    img_w, img_h = img.size
+    if img_w / img_h > target_ratio:
+        new_w = round(img_h * target_ratio)
+        left = (img_w - new_w) // 2
+        box = (left, 0, left + new_w, img_h)
+    else:
+        new_h = round(img_w / target_ratio)
+        top = (img_h - new_h) // 2
+        box = (0, top, img_w, top + new_h)
+    return img.crop(box).resize((width, height), Image.Resampling.LANCZOS)
 
-def _group(title: str = "") -> QGroupBox:
-    return QGroupBox(title)
 
-class HeroCropDialog(QDialog):
-    def __init__(self, parent, image_path: str):
+def square_logo(img, size):
+    """Square-crop the middle and resize."""
+    side = min(img.size)
+    left = (img.width - side) // 2
+    top = (img.height - side) // 2
+    return img.crop((left, top, left + side, top + side)).resize((size, size), Image.Resampling.LANCZOS)
+
+
+def circle_logo(img, size):
+    """Square-crop the middle, then cut it into a circle with a transparent background."""
+    square = square_logo(img, size)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    circle = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    circle.paste(square, (0, 0), mask)
+    return circle
+
+
+def render_image(path, kind, box=None):
+    """
+    Build the image for a Hero or app-logo slot.
+    box is (x, y, w, h) in source-image pixels from the crop dialog; None means auto-crop.
+    """
+    img = Image.open(path).convert("RGBA")
+    if box:
+        x, y, w, h = box
+        img = img.crop((x, y, x + w, y + h))
+    if kind == "Hero":
+        return center_crop(img, *HERO_SIZE)
+    if kind == "AppLogoCircle":
+        return circle_logo(img, LOGO_SIZE)
+    return square_logo(img, LOGO_SIZE)
+
+
+def pil_to_qpixmap(img):
+    img = img.convert("RGBA")
+    data = img.tobytes("raw", "RGBA")
+    qimg = QImage(data, img.width, img.height, img.width * 4, QImage.Format_RGBA8888)
+    return QPixmap.fromImage(qimg.copy())
+
+
+class Bus(QObject):
+    """Carries results from background threads back to the UI thread."""
+    apps_loaded = Signal(object)
+    status = Signal(str, str)   # message, level: "success" | "error" | "info"
+
+
+class ToastPreview(QFrame):
+    """Windows toast card. Background is the SVG for this Windows version, stretched to fit."""
+
+    WIDTH = 380
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Crop Hero Image  (364 \u00d7 180)")
-        self.setModal(True)
-        self._out_path: str | None = None
-        self._dragging = False
-        self._drag_start = QPoint()
-        self._box_origin = QPoint()
+        self.setFixedWidth(self.WIDTH)
 
-        img = QImage(image_path)
-        if img.isNull():
-            QMessageBox.critical(self, "Error", "Cannot load image.")
-            self.reject()
-            return
+        self._svg = None
+        svg_path = preview_background_svg()
+        if svg_path.exists():
+            renderer = QSvgRenderer(str(svg_path))
+            if renderer.isValid():
+                self._svg = renderer
 
-        src_w, src_h = img.width(), img.height()
-        self._scale  = min(600 / src_w, 480 / src_h, 1.0)
-        self._prev_w = max(1, int(src_w * self._scale))
-        self._prev_h = max(1, int(src_h * self._scale))
-        self._src_img = img
-
-        bw = self._prev_w
-        bh = int(bw / HERO_RATIO)
-        if bh > self._prev_h:
-            bh = self._prev_h
-            bw = int(bh * HERO_RATIO)
-        self._box = QRect(
-            (self._prev_w - bw) // 2,
-            (self._prev_h - bh) // 2,
-            bw, bh,
-            )
-
-        scaled = img.scaled(self._prev_w, self._prev_h,
-                            Qt.IgnoreAspectRatio,
-                            Qt.SmoothTransformation)
-        self._preview = QPixmap.fromImage(scaled)
-        self._build_ui()
-
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(
-            "Drag the blue rectangle to choose the hero crop region."))
-
-        self._canvas = QWidget()
-        self._canvas.setFixedSize(self._prev_w, self._prev_h)
-        self._canvas.setMouseTracking(True)
-        self._canvas.paintEvent      = self._paint
-        self._canvas.mousePressEvent = self._mouse_down
-        self._canvas.mouseReleaseEvent = self._mouse_up
-        self._canvas.mouseMoveEvent  = self._mouse_move
-        layout.addWidget(self._canvas)
-
-        self._coord_lbl = QLabel()
-        self._update_coord()
-        layout.addWidget(self._coord_lbl)
-        layout.addWidget(_separator())
-
-        btns = QHBoxLayout()
-        btns.addStretch()
-        self._ok_btn = QPushButton("Crop && Send")
-        self._ok_btn.clicked.connect(self._do_crop)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        btns.addWidget(self._ok_btn)
-        btns.addWidget(cancel)
-        layout.addLayout(btns)
-        self.adjustSize()
-
-    def _paint(self, _event):
-        p = QPainter(self._canvas)
-        p.drawPixmap(0, 0, self._preview)
-        p.setBrush(QBrush(QColor(0, 0, 0, 110)))
-        p.setPen(Qt.PenStyle.NoPen)
-        b = self._box
-        p.drawRect(0, 0, self._prev_w, b.y())
-        p.drawRect(0, b.y() + b.height(),
-                   self._prev_w, self._prev_h - b.y() - b.height())
-        p.drawRect(0, b.y(), b.x(), b.height())
-        p.drawRect(b.x() + b.width(), b.y(),
-                   self._prev_w - b.x() - b.width(), b.height())
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(0, 120, 215), 2))
-        p.drawRect(b)
-        p.setBrush(QBrush(QColor(0, 120, 215)))
-        p.setPen(Qt.PenStyle.NoPen)
-        for cx, cy in [(b.x(), b.y()), (b.right(), b.y()),
-                       (b.x(), b.bottom()), (b.right(), b.bottom())]:
-            p.drawEllipse(QPoint(cx, cy), 5, 5)
-        p.end()
-
-    def _mouse_down(self, e):
-        if self._box.contains(e.pos()):
-            self._dragging  = True
-            self._drag_start = e.pos()
-            self._box_origin = self._box.topLeft()
-            self._canvas.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
-
-    def _mouse_up(self, _e):
-        self._dragging = False
-        self._canvas.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
-
-    def _mouse_move(self, e):
-        if not self._dragging:
-            cur = (Qt.CursorShape.SizeAllCursor
-                   if self._box.contains(e.pos())
-                   else Qt.CursorShape.ArrowCursor)
-            self._canvas.setCursor(QCursor(cur))
-            return
-        dx = e.pos().x() - self._drag_start.x()
-        dy = e.pos().y() - self._drag_start.y()
-        nx = max(0, min(self._box_origin.x() + dx,
-                        self._prev_w - self._box.width()))
-        ny = max(0, min(self._box_origin.y() + dy,
-                        self._prev_h - self._box.height()))
-        self._box.moveTo(nx, ny)
-        self._update_coord()
-        self._canvas.update()
-
-    def _update_coord(self):
-        sx = int(self._box.x()      / self._scale)
-        sy = int(self._box.y()      / self._scale)
-        sw = int(self._box.width()  / self._scale)
-        sh = int(self._box.height() / self._scale)
-        self._coord_lbl.setText(
-            f"Source crop:  x={sx}  y={sy}  {sw} \u00d7 {sh} px")
-
-    def _do_crop(self):
-        sx = max(0, min(int(self._box.x()      / self._scale),
-                        self._src_img.width()  - 1))
-        sy = max(0, min(int(self._box.y()      / self._scale),
-                        self._src_img.height() - 1))
-        sw = max(1, min(int(self._box.width()  / self._scale),
-                        self._src_img.width()  - sx))
-        sh = max(1, min(int(self._box.height() / self._scale),
-                        self._src_img.height() - sy))
-
-        cropped = self._src_img.copy(sx, sy, sw, sh)
-        final   = cropped.scaled(HERO_W, HERO_H,
-                                 Qt.IgnoreAspectRatio,
-                                 Qt.SmoothTransformation)
-        fd, tmp = tempfile.mkstemp(suffix="_hero_crop.png", prefix="toastgen_")
-        os.close(fd)
-        final.save(tmp, "PNG")
-        self._out_path = tmp
-        self.accept()
-
-    def cropped_path(self) -> str | None:
-        return self._out_path
-
-
-class ImageRow(QWidget):
-    def __init__(self, label: str, parent=None):
-        super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-
-        row.addWidget(QLabel(label), 0)
-
-        self.path_edit = QLineEdit()
-        row.addWidget(self.path_edit, 1)
-
-        browse = QPushButton("Browse\u2026")
-        browse.setFixedWidth(80)
-        browse.clicked.connect(self._browse)
-        row.addWidget(browse, 0)
-
-        self.type_combo = QComboBox()
-        self.type_combo.addItems(IMAGE_TYPE_LABELS)
-        self.type_combo.setFixedWidth(130)
-        self.type_combo.currentTextChanged.connect(self._on_type_change)
-        row.addWidget(self.type_combo, 0)
-
-        self._shape_widget = QWidget()
-        sh = QHBoxLayout(self._shape_widget)
-        sh.setContentsMargins(0, 0, 0, 0)
-        sh.addWidget(QLabel("Logo shape:"))
-        self.rb_circle = QRadioButton("Circle")
-        self.rb_square = QRadioButton("Square")
-        self.rb_circle.setChecked(True)
-        grp = QButtonGroup(self)
-        grp.addButton(self.rb_circle)
-        grp.addButton(self.rb_square)
-        sh.addWidget(self.rb_circle)
-        sh.addWidget(self.rb_square)
-        self._shape_widget.setVisible(False)
-
-    def shape_row_widget(self) -> QWidget:
-        return self._shape_widget
-
-    def reset(self):
-        self.path_edit.clear()
-        self.type_combo.setCurrentText("No image")
-        self.rb_circle.setChecked(True)
-        self._shape_widget.setVisible(False)
-
-    def _browse(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Image", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.gif)",
+        self.setStyleSheet(
+            "QLabel { background: transparent; color: #f2f2f2; }"
+            "QPushButton { background: #3b3b3b; color: #f2f2f2; border: none; "
+            "border-radius: 4px; padding: 8px; font-size: 10pt; }"
         )
-        if path:
-            self.path_edit.setText(path)
 
-    def _on_type_change(self, text: str):
-        self._shape_widget.setVisible(text == "App logo")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 16)
+        layout.setSpacing(10)
+
+        # Header: source app name and close button
+        self.source_label = QLabel()
+        self.source_label.setStyleSheet("color: #c9c9c9; font-size: 9pt;")
+        close_label = QLabel("✕")
+        close_label.setStyleSheet("color: #c9c9c9; font-size: 9pt;")
+        header = QHBoxLayout()
+        header.addWidget(self.source_label)
+        header.addStretch(1)
+        header.addWidget(close_label)
+        layout.addLayout(header)
+
+        # Hero banner (full width, above the text)
+        self.hero_label = QLabel()
+        self.hero_label.setAlignment(Qt.AlignCenter)
+        self.hero_label.hide()
+        layout.addWidget(self.hero_label)
+
+        # Logo on the left, title and text on the right
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        self.logo_label = QLabel()
+        self.logo_label.setFixedSize(48, 48)
+        self.logo_label.hide()
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        self.title_label = QLabel()
+        self.title_label.setStyleSheet("font-size: 11pt; font-weight: 600;")
+        self.body_label = QLabel()
+        self.body_label.setWordWrap(True)
+        self.body_label.setStyleSheet("color: #d4d4d4; font-size: 10pt;")
+        text.addWidget(self.title_label)
+        text.addWidget(self.body_label)
+        body.addWidget(self.logo_label, 0, Qt.AlignTop)
+        body.addLayout(text, 1)
+        layout.addLayout(body)
+
+        # Inline image (below the text)
+        self.inline_label = QLabel()
+        self.inline_label.setAlignment(Qt.AlignCenter)
+        self.inline_label.hide()
+        layout.addWidget(self.inline_label)
+
+        # Buttons
+        button_row = QHBoxLayout()
+        button_row.setSpacing(8)
+        self.button_1 = QPushButton()
+        self.button_2 = QPushButton()
+        for button in (self.button_1, self.button_2):
+            button.setFocusPolicy(Qt.NoFocus)
+            button.hide()
+            button_row.addWidget(button)
+        layout.addLayout(button_row)
+
+    @staticmethod
+    def _show_pixmap(label, pixmap, max_w, max_h):
+        if pixmap is None:
+            label.clear()
+            label.hide()
+            return
+        label.setPixmap(pixmap.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        label.show()
+
+    def set_content(self, source, title, body, hero=None, logo=None, inline=None, buttons=()):
+        self.source_label.setText(source)
+        self.title_label.setText(title)
+        self.body_label.setText(body)
+
+        inner_w = self.WIDTH - 32
+        self._show_pixmap(self.hero_label, hero, inner_w, 180)
+        self._show_pixmap(self.logo_label, logo, 48, 48)
+        self._show_pixmap(self.inline_label, inline, inner_w, 180)
+
+        labels = [text for text in buttons if text][:2]
+        for index, button in enumerate((self.button_1, self.button_2)):
+            if index < len(labels):
+                button.setText(labels[index])
+                button.show()
+            else:
+                button.hide()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect())
+        if self._svg is not None:
+            self._svg.render(painter, rect)
+        else:
+            painter.setPen(QPen(QColor(64, 64, 64), 1))
+            painter.setBrush(QColor(32, 32, 32))
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        painter.end()
 
 
-class ToastFrame(QMainWindow):
+class CropCanvas(QWidget):
+    """Shows the image with a crop frame. Drag inside to move, drag a corner to resize, scroll to zoom."""
+    changed = Signal()
 
-    _status_signal = pyqtSignal(str)
-    _reply_signal  = pyqtSignal(str)
+    CORNER_GRAB = 14   # pixels on screen
+    OPPOSITE = {"tl": "br", "tr": "bl", "bl": "tr", "br": "tl"}
 
-    REPLY_ID = "toast_reply_input"
+    def __init__(self, pixmap, kind, box=None, parent=None):
+        super().__init__(parent)
+        self.pixmap = pixmap
+        self.img_w = pixmap.width()
+        self.img_h = pixmap.height()
+        self.kind = kind
+        self.circle = kind == "AppLogoCircle"
+        self.ratio = HERO_SIZE[0] / HERO_SIZE[1] if kind == "Hero" else 1.0
+        self.box = list(box) if box else self.default_box()   # [x, y, w, h] in image pixels
+        self.drag_mode = None
+        self.drag_anchor = None
+        self.drag_last = None
+        self.corner = None
+        self.setMinimumSize(560, 420)
 
+    def default_box(self):
+        """Largest frame with the right ratio, centered."""
+        if self.img_w / self.img_h > self.ratio:
+            h = self.img_h
+            w = h * self.ratio
+        else:
+            w = self.img_w
+            h = w / self.ratio
+        return [(self.img_w - w) / 2, (self.img_h - h) / 2, w, h]
+
+    # Mapping between the image and the widget (the image is shown fitted and centered)
+    def _scale_offset(self):
+        scale = min(self.width() / self.img_w, self.height() / self.img_h)
+        ox = (self.width() - self.img_w * scale) / 2
+        oy = (self.height() - self.img_h * scale) / 2
+        return scale, ox, oy
+
+    def to_view(self, x, y):
+        scale, ox, oy = self._scale_offset()
+        return QPointF(ox + x * scale, oy + y * scale)
+
+    def to_image(self, point):
+        scale, ox, oy = self._scale_offset()
+        return ((point.x() - ox) / scale, (point.y() - oy) / scale)
+
+    def image_view_rect(self):
+        scale, ox, oy = self._scale_offset()
+        return QRectF(ox, oy, self.img_w * scale, self.img_h * scale)
+
+    def view_crop_rect(self):
+        x, y, w, h = self.box
+        return QRectF(self.to_view(x, y), self.to_view(x + w, y + h))
+
+    def crop_box(self):
+        """Final crop as integer (x, y, w, h) that keeps the exact ratio."""
+        x, y, w, _ = self.box
+        w_i = min(int(round(w)), self.img_w)
+        h_i = min(int(round(w_i / self.ratio)), self.img_h)
+        x_i = min(max(int(round(x)), 0), self.img_w - w_i)
+        y_i = min(max(int(round(self.box[1])), 0), self.img_h - h_i)
+        return (x_i, y_i, w_i, h_i)
+
+    # Drawing
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(24, 24, 24))
+
+        image_rect = self.image_view_rect()
+        painter.drawPixmap(image_rect, self.pixmap, QRectF(self.pixmap.rect()))
+
+        crop = self.view_crop_rect()
+        outside = QPainterPath()
+        outside.addRect(image_rect)
+        hole = QPainterPath()
+        if self.circle:
+            hole.addEllipse(crop)
+        else:
+            hole.addRect(crop)
+        painter.fillPath(outside.subtracted(hole), QColor(0, 0, 0, 160))
+
+        painter.setPen(QPen(QColor(255, 255, 255), 2))
+        painter.setBrush(Qt.NoBrush)
+        if self.circle:
+            painter.drawEllipse(crop)
+        else:
+            painter.drawRect(crop)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255))
+        for point in (crop.topLeft(), crop.topRight(), crop.bottomLeft(), crop.bottomRight()):
+            painter.drawRect(QRectF(point.x() - 5, point.y() - 5, 10, 10))
+        painter.end()
+
+    # Mouse and wheel
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position()
+        crop = self.view_crop_rect()
+        corners = {
+            "tl": crop.topLeft(),
+            "tr": crop.topRight(),
+            "bl": crop.bottomLeft(),
+            "br": crop.bottomRight(),
+        }
+        for name, point in corners.items():
+            if (pos - point).manhattanLength() <= self.CORNER_GRAB:
+                self.drag_mode = "resize"
+                self.corner = name
+                x, y, w, h = self.box
+                image_corners = {"tl": (x, y), "tr": (x + w, y), "bl": (x, y + h), "br": (x + w, y + h)}
+                self.drag_anchor = image_corners[self.OPPOSITE[name]]
+                return
+        if crop.contains(pos):
+            self.drag_mode = "move"
+            self.drag_last = self.to_image(pos)
+
+    def mouseMoveEvent(self, event):
+        if self.drag_mode is None:
+            return
+        mx, my = self.to_image(event.position())
+        x, y, w, h = self.box
+
+        if self.drag_mode == "move":
+            last_x, last_y = self.drag_last
+            x = min(max(x + mx - last_x, 0), self.img_w - w)
+            y = min(max(y + my - last_y, 0), self.img_h - h)
+            self.drag_last = (mx, my)
+        else:
+            ax, ay = self.drag_anchor
+            dir_x = 1 if mx >= ax else -1
+            dir_y = 1 if my >= ay else -1
+            new_w = max(abs(mx - ax), abs(my - ay) * self.ratio, MIN_CROP)
+            max_w_x = self.img_w - ax if dir_x > 0 else ax
+            max_h_y = self.img_h - ay if dir_y > 0 else ay
+            new_w = min(new_w, max_w_x, max_h_y * self.ratio)
+            w, h = new_w, new_w / self.ratio
+            x = ax if dir_x > 0 else ax - w
+            y = ay if dir_y > 0 else ay - h
+
+        self.box = [x, y, w, h]
+        self.update()
+        self.changed.emit()
+
+    def mouseReleaseEvent(self, _event):
+        self.drag_mode = None
+
+    def wheelEvent(self, event):
+        factor = 1.05 if event.angleDelta().y() > 0 else 1 / 1.05
+        x, y, w, h = self.box
+        cx, cy = x + w / 2, y + h / 2
+        max_w = min(2 * cx, 2 * (self.img_w - cx), 2 * min(cy, self.img_h - cy) * self.ratio)
+        new_w = min(max(w * factor, MIN_CROP), max_w)
+        new_h = new_w / self.ratio
+        x = min(max(cx - new_w / 2, 0), self.img_w - new_w)
+        y = min(max(cy - new_h / 2, 0), self.img_h - new_h)
+        self.box = [x, y, new_w, new_h]
+        self.update()
+        self.changed.emit()
+
+
+class CropDialog(QDialog):
+    """Crop window for one image. Returns the crop as (x, y, w, h) in source pixels."""
+
+    def __init__(self, path, kind, box=None, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        titles = {
+            "Hero": "Crop hero image",
+            "AppLogoCircle": "Crop app logo (circle)",
+            "AppLogoSquare": "Crop app logo (square)",
+        }
+        self.setWindowTitle(titles.get(kind, "Crop image"))
+        self.resize(1040, 680)
+
+        self.canvas = CropCanvas(QPixmap(path), kind, box)
+        self.canvas.changed.connect(self.refresh_preview)
+
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.size_label = CaptionLabel()
+
+        hint = CaptionLabel(
+            "Drag the frame to move it, drag a corner to resize, "
+            "scroll to zoom. The shape is locked to the toast slot."
+        )
+        hint.setWordWrap(True)
+
+        reset_btn = PushButton("Reset")
+        reset_btn.clicked.connect(self.reset_crop)
+        cancel_btn = PushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        apply_btn = PrimaryPushButton("Apply crop")
+        apply_btn.clicked.connect(self.accept)
+
+        side = QVBoxLayout()
+        side.setSpacing(12)
+        side.addWidget(StrongBodyLabel("Preview"))
+        side.addWidget(self.preview, 0, Qt.AlignCenter)
+        side.addWidget(self.size_label)
+        side.addWidget(hint)
+        side.addStretch(1)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(reset_btn)
+        buttons.addStretch(1)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(apply_btn)
+        side.addLayout(buttons)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(20, 20, 20, 20)
+        root.setSpacing(20)
+        root.addWidget(self.canvas, 3)
+        root.addLayout(side, 2)
+
+        self.refresh_preview()
+
+    def crop_box(self):
+        return self.canvas.crop_box()
+
+    def reset_crop(self):
+        self.canvas.box = self.canvas.default_box()
+        self.canvas.update()
+        self.refresh_preview()
+
+    def refresh_preview(self):
+        x, y, w, h = self.canvas.crop_box()
+        part = self.canvas.pixmap.copy(QRect(x, y, w, h))
+
+        if is_logo(self.kind):
+            width, height = 220, 220
+        else:
+            width, height = 320, round(320 * HERO_SIZE[1] / HERO_SIZE[0])
+
+        out = QPixmap(width, height)
+        out.fill(Qt.transparent)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        if self.kind == "AppLogoCircle":
+            clip = QPainterPath()
+            clip.addEllipse(QRectF(0, 0, width, height))
+            painter.setClipPath(clip)
+        painter.drawPixmap(QRectF(0, 0, width, height), part, QRectF(part.rect()))
+        painter.end()
+
+        self.preview.setPixmap(out)
+        self.size_label.setText(f"Crop: {w} × {h} px")
+
+
+class ToastWindow(FluentWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(WINDOW_TITLE)
-        self.setWindowFlag(Qt.WindowMaximizeButtonHint, False)
+        self.bus = Bus(self)
+        self.apps = []
+        self.image_slots = []
+        self._hero = None
+        self._logo = None
+        self._inline = None
+        self._toaster = None
+        self._toast = None
 
-        self.start_apps = load_start_apps()
-        self.app_lookup = {
-            f"{a['Name']} [{a['AppID']}]": a for a in self.start_apps
-        }
+        self.setWindowTitle("ToastGeneratorReal")
+        self.resize(1120, 740)
 
-        self._status_signal.connect(self._set_status)
-        self._reply_signal.connect(self._show_reply_dialog)
+        self.bus.apps_loaded.connect(self.populate_apps)
+        self.bus.status.connect(self.notify)
 
-        self._build_ui()
-        self._lock_window_size()
+        self.create_page = self.build_create_page()
+        self.about_page = self.build_about_page()
+        self.addSubInterface(self.create_page, FIF.ADD, "Create")
+        self.addSubInterface(self.about_page, FIF.INFO, "About", NavigationItemPosition.BOTTOM)
 
-    def _build_ui(self):
-        tabs = QTabWidget()
-        self.setCentralWidget(tabs)
+        self._hide_title_icon()
+        threading.Thread(target=self._load_apps, daemon=True).start()
 
-        creator = QWidget()
-        about   = QWidget()
-        tabs.addTab(creator, "  Notification Creator  ")
-        tabs.addTab(about,   "  About  ")
+    def _hide_title_icon(self):
+        """The icon is for the taskbar only, so hide the copy drawn inside the window's title bar."""
+        bar = getattr(self, "titleBar", None)
+        if bar is None:
+            return
+        for label in bar.findChildren(QLabel):
+            pixmap = label.pixmap()
+            if pixmap is not None and not pixmap.isNull():
+                label.hide()
 
-        self._build_creator(creator)
-        self._build_about(about)
+    # ----- Layout helpers -------------------------------------------------
 
-        self._statusbar = QStatusBar()
-        self.setStatusBar(self._statusbar)
-        self._statusbar.showMessage("Ready.")
+    def _card(self, title):
+        card = CardWidget()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 20)
+        layout.setSpacing(12)
+        layout.addWidget(StrongBodyLabel(title))
+        return card, layout
 
-        right = QLabel(f"Build {_windows_build()}")
-        right.setAlignment(Qt.AlignRight)
-        self._statusbar.addPermanentWidget(right)
-
-    def _build_creator(self, container: QWidget):
-        layout = QVBoxLayout(container)
-        layout.setSpacing(8)
-        layout.setContentsMargins(10, 10, 10, 10)
-
-        layout.addWidget(_section_label("Toast Type"))
-        layout.addWidget(self._make_preset_box(container))
-
-        layout.addWidget(_section_label("Toast Source"))
-        layout.addWidget(self._make_source_box(container))
-
-        layout.addWidget(_section_label("Content"))
-        layout.addWidget(self._make_content_box(container))
-
-        layout.addWidget(_section_label("Images"))
-        layout.addWidget(self._make_images_box(container))
-
-        layout.addWidget(_section_label("Action Buttons"))
-        layout.addWidget(self._make_buttons_box(container))
-
-        self.btn_send = QPushButton("Create Notification")
-        self.btn_send.setObjectName("send_btn")
-        f = self.btn_send.font()
-        f.setBold(True)
-        f.setPointSize(f.pointSize() + 1)
-        self.btn_send.setFont(f)
-        self.btn_send.setMinimumHeight(28)
-        self.btn_send.clicked.connect(self._on_send)
-
-        self.btn_reset = QPushButton("Reset")
-        self.btn_reset.clicked.connect(self._reset_form)
-
-        send_row = QHBoxLayout()
-        send_row.addStretch()
-        send_row.addWidget(self.btn_reset)
-        send_row.addWidget(self.btn_send)
-        send_row.addStretch()
-        layout.addLayout(send_row)
-        layout.addStretch()
-
-    def _make_preset_box(self, _parent) -> QGroupBox:
-        g = _group()
-        fl = QFormLayout(g)
-        fl.setContentsMargins(8, 8, 8, 8)
-        fl.setVerticalSpacing(4)
-        fl.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-
-        self.cmb_preset = QComboBox()
-        self.cmb_preset.addItems(list(TOAST_PRESETS.keys()))
-        self.cmb_preset.currentTextChanged.connect(self._on_preset)
-        fl.addRow("Preset:", self.cmb_preset)
-
-        self._preset_hint = QLabel("")
-        self._preset_hint.setStyleSheet("color: #444488;")
-        fl.addRow("", self._preset_hint)
-        return g
-
-    def _make_source_box(self, _parent) -> QGroupBox:
-        g = _group()
-        fl = QFormLayout(g)
-        fl.setContentsMargins(8, 8, 8, 8)
-        fl.setVerticalSpacing(4)
-        fl.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-
-        self.txt_app_name = QLineEdit(DEFAULT_APP_NAME)
-        fl.addRow("Source name:", self.txt_app_name)
-
-        self.cmb_app_id = QComboBox()
-        self.cmb_app_id.setEditable(True)
-        self.cmb_app_id.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        choices = [f"{a['Name']} [{a['AppID']}]" for a in self.start_apps]
-        self.cmb_app_id.addItems(choices)
-        self.cmb_app_id.setCurrentText(DEFAULT_APP_ID)
-        self.cmb_app_id.currentTextChanged.connect(self._on_appid_changed)
-        fl.addRow("AppUserModelID:", self.cmb_app_id)
-        return g
-
-    def _make_content_box(self, _parent) -> QGroupBox:
-        g = _group()
-        fl = QFormLayout(g)
-        fl.setContentsMargins(8, 8, 8, 8)
-        fl.setVerticalSpacing(4)
-        fl.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-
-        self.txt_title = QLineEdit("Title")
-        fl.addRow("Title:", self.txt_title)
-
-        self.txt_body = QTextEdit("Text")
-        self.txt_body.setFixedHeight(60)
-        fl.addRow("Body:", self.txt_body)
-
-        return g
-
-    def _make_images_box(self, _parent) -> QGroupBox:
-        g = _group()
-        vl = QVBoxLayout(g)
-        vl.setContentsMargins(8, 8, 8, 8)
-        vl.setSpacing(4)
-
-        self.img_row1 = ImageRow("Image 1:")
-        self.img_row2 = ImageRow("Image 2:")
-        vl.addWidget(self.img_row1)
-        vl.addWidget(self.img_row1.shape_row_widget())
-        vl.addWidget(self.img_row2)
-        vl.addWidget(self.img_row2.shape_row_widget())
-        return g
-
-    def _make_buttons_box(self, _parent) -> QGroupBox:
-        g = _group()
-        fl = QFormLayout(g)
-        fl.setContentsMargins(8, 8, 8, 8)
-        fl.setVerticalSpacing(4)
-        fl.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-
-        self.txt_btn1 = QLineEdit()
-        self.txt_btn2 = QLineEdit()
-        fl.addRow("Button 1 label:", self.txt_btn1)
-        fl.addRow("Button 2 label:", self.txt_btn2)
-
-        fl.addRow(_separator())
-
-        self.chk_reply = QCheckBox("Enable reply text box")
-        self.chk_reply.stateChanged.connect(self._on_reply_toggle)
-        fl.addRow(self.chk_reply)
-
-        self.txt_rph = QLineEdit("Write a reply\u2026")
-        self.txt_rph.setEnabled(False)
-        fl.addRow("Placeholder text:", self.txt_rph)
-
-        self.txt_rdv = QLineEdit()
-        self.txt_rdv.setEnabled(False)
-        fl.addRow("Default reply value:", self.txt_rdv)
-        return g
-
-    def _lock_window_size(self):
-        self.adjustSize()
-        frame_size = self.frameSize()
-        if frame_size.width() <= 0 or frame_size.height() <= 0:
-            frame_size = self.sizeHint()
-
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            available = screen.availableGeometry()
-            width = min(frame_size.width(), max(760, available.width() - 80))
-            height = min(frame_size.height(), max(640, available.height() - 80))
+    def _field(self, label, item):
+        box = QVBoxLayout()
+        box.setSpacing(6)
+        box.addWidget(BodyLabel(label))
+        if isinstance(item, QLayout):
+            box.addLayout(item)
         else:
-            width = frame_size.width()
-            height = frame_size.height()
+            box.addWidget(item)
+        return box
 
-        self.setFixedSize(width, height)
+    # ----- Create page ----------------------------------------------------
 
-    def _build_about(self, container: QWidget):
-        vl = QVBoxLayout(container)
-        vl.setContentsMargins(20, 20, 20, 20)
-        vl.setSpacing(10)
+    def build_create_page(self):
+        page = QWidget(self)
+        page.setObjectName("createInterface")
 
-        title = QLabel(WINDOW_TITLE)
-        f = title.font()
-        f.setPointSize(f.pointSize() + 4)
-        f.setBold(True)
-        title.setFont(f)
-        vl.addWidget(title)
+        self.toast_preview = ToastPreview()
 
-        vl.addWidget(QLabel(
-            f"Windows Toast Notification Generator"))
-        vl.addWidget(_separator())
-        vl.addWidget(QLabel("Made by @pixxxxyll"))
-        vl.addWidget(QLabel(
-            "theres no virus on this trust me"))
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(36, 24, 36, 24)
+        outer.setSpacing(16)
+        outer.addWidget(TitleLabel("Create notification", page))
 
-        links = [
-            ("GitHub",          "https://github.com/pixxxxyll"),
-            ("YouTube",         "https://www.youtube.com/@pixxxxyll"),
-            ("Discord server",  "https://discord.gg/TR9cjWcZmp"),
-        ]
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        for label, url in links:
-            btn = QPushButton(label)
-            btn.setObjectName("link_btn")
-            btn.setCursor(QCursor(Qt.PointingHandCursor))
-            btn.setFixedHeight(26)
-            btn.clicked.connect(lambda _, u=url: self._open_external_link(u))
-            btn_row.addWidget(btn)
-        btn_row.addStretch()
-        vl.addLayout(btn_row)
-        vl.addWidget(_separator())
+        columns = QHBoxLayout()
+        columns.setSpacing(20)
+        outer.addLayout(columns, 1)
 
-        info = [
-            ("Hero image",   "Large banner at top \u2014 drag to crop before sending."),
-            ("Inline image", "Thumbnail on the right side of the toast."),
-            ("App logo",     "Replaces the app icon \u2014 circle or square."),
-            ("Button 1/2",   "Action buttons inside the toast."),
-            ("Reply box",    "Inline text field for reply-style toasts."),
-        ]
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(20)
-        grid.setVerticalSpacing(8)
-        for row, (key, desc) in enumerate(info):
-            kl = QLabel(key)
-            f  = kl.font(); f.setBold(True); kl.setFont(f)
-            grid.addWidget(kl,           row, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(QLabel(desc), row, 1, Qt.AlignmentFlag.AlignTop)
-        grid.setColumnStretch(1, 1)
-        vl.addLayout(grid)
-        vl.addStretch()
+        # Left: scrollable editor cards
+        holder = QWidget()
+        holder.setStyleSheet("background: transparent;")
+        form = QVBoxLayout(holder)
+        form.setContentsMargins(0, 0, 8, 0)
+        form.setSpacing(16)
+        form.addWidget(self._source_card())
+        form.addWidget(self._content_card())
+        form.addStretch(1)
 
-    def _set_status(self, msg: str):
-        self._statusbar.showMessage(msg)
+        scroll = ScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("background: transparent; border: none;")
+        scroll.setWidget(holder)
+        columns.addWidget(scroll, 3)
 
-    def _open_external_link(self, url: str):
-        try:
-            if QDesktopServices.openUrl(QUrl(url)):
-                self._set_status(f"Opened {url}")
-                return
-        except Exception:
-            pass
+        # Right: live preview and send button
+        side = QVBoxLayout()
+        side.setSpacing(12)
+        side.addWidget(CaptionLabel("Live preview"))
+        side.addWidget(self.toast_preview, 0, Qt.AlignHCenter)
+        self.send_btn = PrimaryPushButton("Create notification")
+        self.send_btn.clicked.connect(self.create_toast)
+        side.addWidget(self.send_btn)
+        side.addStretch(1)
+        columns.addLayout(side, 2)
 
-        QMessageBox.warning(
-            self,
-            "Open link failed",
-            f"Could not open this link:\n{url}",
+        self.source_edit.textChanged.connect(self.update_preview)
+        self.title_edit.textChanged.connect(self.update_preview)
+        self.body_edit.textChanged.connect(self.update_preview)
+        self.btn1_edit.textChanged.connect(self.update_preview)
+        self.btn2_edit.textChanged.connect(self.update_preview)
+        self.refresh_images()
+        return page
+
+    def _source_card(self):
+        card, layout = self._card("Source")
+
+        self.source_edit = LineEdit()
+        self.source_edit.setText(DEFAULT_APP_NAME)
+        self.source_edit.setPlaceholderText("Toast source name")
+
+        self.app_combo = ComboBox()
+        self.app_combo.addItem("Loading apps...")
+        self.app_combo.currentIndexChanged.connect(self.on_app_picked)
+
+        self.aumid_edit = LineEdit()
+        self.aumid_edit.setText(DEFAULT_APP_ID)
+        self.aumid_edit.setPlaceholderText("AppUserModelID")
+
+        layout.addLayout(self._field("Toast source name", self.source_edit))
+        layout.addLayout(self._field("Installed app", self.app_combo))
+        layout.addLayout(self._field("AppUserModelID", self.aumid_edit))
+
+        note = CaptionLabel(
+            "The source name is shown above the toast. "
+            "Picking an installed app fills in its AppUserModelID."
         )
-        self._set_status(f"Failed to open {url}")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        return card
 
-    def _on_reply_toggle(self, state: int):
-        on = bool(state)
-        self.txt_rph.setEnabled(on)
-        self.txt_rdv.setEnabled(on)
+    def _content_card(self):
+        card, layout = self._card("Notification")
 
-    def _on_appid_changed(self, text: str):
-        m = re.search(r"\[(.+)\]$", text.strip())
-        app_id = m.group(1).strip() if m else text.strip()
-        item = self.app_lookup.get(text.strip())
-        if item:
-            self.txt_app_name.setText(item["Name"])
-        else:
-            for a in self.start_apps:
-                if a["AppID"] == app_id:
-                    self.txt_app_name.setText(a["Name"])
-                    break
+        self.title_edit = LineEdit()
+        self.title_edit.setText("Title")
 
-    def _on_preset(self, text: str):
-        p = TOAST_PRESETS.get(text, {})
-        if not p:
-            self._preset_hint.setText("")
+        self.body_edit = TextEdit()
+        self.body_edit.setPlainText("Text")
+        self.body_edit.setFixedHeight(90)
+
+        layout.addLayout(self._field("Title", self.title_edit))
+        layout.addLayout(self._field("Text", self.body_edit))
+
+        self.image_slots = [
+            self._image_row(layout, "Image 1"),
+            self._image_row(layout, "Image 2"),
+        ]
+
+        self.btn1_edit = LineEdit()
+        self.btn1_edit.setPlaceholderText("Optional")
+        self.btn2_edit = LineEdit()
+        self.btn2_edit.setPlaceholderText("Optional")
+        layout.addLayout(self._field("Button 1", self.btn1_edit))
+        layout.addLayout(self._field("Button 2", self.btn2_edit))
+        return card
+
+    def _image_row(self, layout, label):
+        row = QHBoxLayout()
+        row.setSpacing(8)
+
+        path_edit = LineEdit()
+        path_edit.setPlaceholderText("Path to an image")
+
+        browse = PushButton("Browse")
+        crop_btn = PushButton("Crop...")
+        crop_btn.setFixedWidth(96)
+
+        type_combo = ComboBox()
+        for text in IMAGE_LABELS:
+            type_combo.addItem(text)
+        type_combo.setCurrentIndex(0)
+        type_combo.setFixedWidth(170)
+
+        slot = {"path": path_edit, "type": type_combo, "crop": None, "button": crop_btn}
+
+        browse.clicked.connect(lambda: self._browse(path_edit))
+        crop_btn.clicked.connect(lambda: self._open_crop(slot))
+        path_edit.textChanged.connect(lambda _: self._reset_crop(slot))
+        type_combo.currentIndexChanged.connect(lambda _: self._reset_crop(slot))
+
+        row.addWidget(path_edit, 1)
+        row.addWidget(browse)
+        row.addWidget(crop_btn)
+        row.addWidget(type_combo)
+        layout.addLayout(self._field(label, row))
+        return slot
+
+    def build_about_page(self):
+        page = QWidget(self)
+        page.setObjectName("aboutInterface")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(36, 24, 36, 24)
+        layout.addWidget(TitleLabel("About", page))
+
+        card, card_layout = self._card("ToastGeneratorReal")
+        card_layout.addWidget(BodyLabel("Build Windows toast notifications from any installed app."))
+        credit = CaptionLabel("this made my @pixxxxyll (Effan), ps this not virus 😂😂🐓🐓🤣🤣🤣🤣🤣🤣")
+        credit.setWordWrap(True)
+        card_layout.addWidget(credit)
+
+        layout.addWidget(card)
+        layout.addStretch(1)
+        return page
+
+    # ----- Behavior -------------------------------------------------------
+
+    def _load_apps(self):
+        self.bus.apps_loaded.emit(load_start_apps())
+
+    def populate_apps(self, apps):
+        self.apps = apps
+        self.app_combo.blockSignals(True)
+        self.app_combo.clear()
+        default_index = 0
+        for index, app in enumerate(apps):
+            self.app_combo.addItem(app["Name"])
+            if app["AppID"] == DEFAULT_APP_ID:
+                default_index = index
+        self.app_combo.setCurrentIndex(default_index)
+        self.app_combo.blockSignals(False)
+
+    def on_app_picked(self, index):
+        if 0 <= index < len(self.apps):
+            app = self.apps[index]
+            self.source_edit.setText(app["Name"])
+            self.aumid_edit.setText(app["AppID"])
+
+    def _browse(self, target):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select image", "", "Images (*.png *.jpg *.jpeg *.bmp *.gif)"
+        )
+        if path:
+            target.setText(path)
+
+    def _reset_crop(self, slot):
+        slot["crop"] = None
+        slot["button"].setText("Crop...")
+        self.refresh_images()
+
+    def _open_crop(self, slot):
+        path = slot["path"].text().strip()
+        kind = IMAGE_KINDS[slot["type"].currentIndex()]
+        if not path or not Path(path).is_file():
+            self.notify("Choose an image before cropping it.", "error")
             return
-        self.txt_title.setText(p.get("title", ""))
-        self.txt_body.setPlainText(p.get("body", ""))
-        self.txt_btn1.setText(p.get("btn1", ""))
-        self.txt_btn2.setText(p.get("btn2", ""))
-        self._preset_hint.setText(
-            "Filled in: title, body, and buttons.  You can still edit any field.")
+        if not is_crop_kind(kind):
+            self.notify("Set the image type to Hero image or an app logo to crop it.", "info")
+            return
 
-    def _on_send(self):
-        self.send_toast()
+        dialog = CropDialog(path, kind, slot["crop"], self)
+        if dialog.exec():
+            slot["crop"] = dialog.crop_box()
+            slot["button"].setText("Edit crop")
+            self.refresh_images()
 
-    def _reset_form(self):
-        self.cmb_preset.setCurrentIndex(0)
-        self._preset_hint.setText("")
-
-        self.txt_app_name.setText(DEFAULT_APP_NAME)
-        self.cmb_app_id.setCurrentText(DEFAULT_APP_ID)
-        self.txt_title.setText("Title")
-        self.txt_body.setPlainText("Text")
-        self.img_row1.reset()
-        self.img_row2.reset()
-
-        self.txt_btn1.clear()
-        self.txt_btn2.clear()
-        self.chk_reply.setChecked(False)
-        self.txt_rph.setText("Write a reply…")
-        self.txt_rdv.clear()
-
-        self._set_status("Form reset.")
-
-    def _current_app_id(self) -> str:
-        text = self.cmb_app_id.currentText().strip()
-        m = re.search(r"\[(.+)\]$", text)
-        return m.group(1).strip() if m else text
-
-    def _crop_hero(self, path: str) -> str | None:
-        dlg = HeroCropDialog(self, path)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            return dlg.cropped_path()
-        return None
-
-    def _attach_images(self, toast: Toast) -> str | None:
-        l2k = {lbl: key for lbl, key in IMAGE_TYPE_OPTIONS}
-        rows = [("Image 1", self.img_row1), ("Image 2", self.img_row2)]
-        seen = []
-        for lbl, row in rows:
-            path = row.path_edit.text().strip()
-            dlbl = row.type_combo.currentText()
-            if not path or dlbl == "No image":
+    def refresh_images(self):
+        """Re-render the hero, logo and inline images for the preview."""
+        self._hero = self._logo = self._inline = None
+        for slot in self.image_slots:
+            kind = IMAGE_KINDS[slot["type"].currentIndex()]
+            path = slot["path"].text().strip()
+            if kind == "none" or not path or not Path(path).is_file():
                 continue
-            if dlbl in seen:
-                return "Image 1 and Image 2 cannot use the same image type."
-            ap = os.path.abspath(path)
-            if not os.path.exists(ap):
-                return f"{lbl} not found: {ap}"
-
-            key = l2k.get(dlbl, "none")
-            pos = _POS.get(key)
-
-            if key == "Hero":
-                cropped = self._crop_hero(ap)
-                if cropped is None:
-                    return None
-                ap = cropped
-
-            cc = row.rb_circle.isChecked() if key == "AppLogo" else None
-
-            if pos is not None:
-                obj = (
-                    ToastDisplayImage.fromPath(ap, position=pos, circleCrop=cc, altText=lbl)
-                    if cc is not None
-                    else ToastDisplayImage.fromPath(ap, position=pos, altText=lbl)
-                )
+            try:
+                if kind == "Inline":
+                    pixmap = QPixmap(path)
+                else:
+                    pixmap = pil_to_qpixmap(render_image(path, kind, slot["crop"]))
+            except Exception:
+                continue
+            if kind == "Hero":
+                self._hero = pixmap
+            elif is_logo(kind):
+                self._logo = pixmap
             else:
-                obj = ToastDisplayImage.fromPath(ap, altText=lbl)
+                self._inline = pixmap
+        self.update_preview()
 
-            toast.AddImage(obj)
-            seen.append(dlbl)
-        return None
+    def update_preview(self):
+        self.toast_preview.set_content(
+            source=self.source_edit.text().strip() or DEFAULT_APP_NAME,
+            title=self.title_edit.text().strip() or "Title",
+            body=self.body_edit.toPlainText().strip() or "Text",
+            hero=self._hero,
+            logo=self._logo,
+            inline=self._inline,
+            buttons=[self.btn1_edit.text().strip(), self.btn2_edit.text().strip()],
+        )
 
-    def _attach_buttons(self, toast: Toast):
-        b1 = self.txt_btn1.text().strip()
-        b2 = self.txt_btn2.text().strip()
+    def save_for_toast(self, path, kind, box):
+        """Return the image path to send. Hero and logo images are rendered to a PNG first."""
+        if not is_crop_kind(kind):
+            return str(Path(path).resolve())
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        out = OUT_DIR / f"{uuid.uuid4().hex}.png"
+        render_image(path, kind, box).save(out, "PNG")
+        return str(out)
 
-        if self.chk_reply.isChecked():
-            ph = self.txt_rph.text().strip() or "Write a reply\u2026"
-            dv = self.txt_rdv.text().strip()
-            toast.AddInput(ToastInputTextBox(self.REPLY_ID, ph, dv))
+    def on_activated(self, event):
+        arguments = getattr(event, "arguments", "")
+        message = f"Toast action clicked: {arguments}" if arguments else "Toast clicked."
+        self.bus.status.emit(message, "info")
 
-        if b1:
-            toast.AddAction(ToastButton(b1, arguments="action=1"))
-        if b2:
-            toast.AddAction(ToastButton(b2, arguments="action=2"))
+    def create_toast(self):
+        if sys.getwindowsversion().build < MIN_BUILD:
+            self.notify("Windows 10 build 10240 or newer is required.", "error")
+            return
 
-    def send_toast(self):
-        app_name = self.txt_app_name.text().strip() or DEFAULT_APP_NAME
-        app_id   = self._current_app_id()
+        source = self.source_edit.text().strip() or DEFAULT_APP_NAME
+        app_id = self.aumid_edit.text().strip()
         if not app_id:
-            QMessageBox.warning(self, WINDOW_TITLE,
-                                "Enter a Windows AppUserModelID "
-                                "or choose one from the list.")
+            self.notify("Enter an AppUserModelID or pick an app from the list.", "error")
             return
 
-        title   = self.txt_title.text().strip()       or "Title"
-        message = self.txt_body.toPlainText().strip()  or "Text"
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        title = self.title_edit.text().strip() or "Title"
+        body = self.body_edit.toPlainText().strip() or "Text"
 
-        toaster = InteractableWindowsToaster(app_name, app_id)
-        toast   = Toast()
-        toast.text_fields  = [title, message]
-        toast.on_activated = self._handle_activated
-        toast.on_dismissed = lambda _: self._status_signal.emit("Toast dismissed.")
-        toast.on_failed    = lambda ev: self._status_signal.emit(f"Toast failed: {ev}")
+        images = []
+        used_slots = set()   # Windows has one hero slot and one app-logo slot
+        for number, slot in enumerate(self.image_slots, start=1):
+            label = f"Image {number}"
+            kind = IMAGE_KINDS[slot["type"].currentIndex()]
+            path = slot["path"].text().strip()
+            if kind == "none" or not path:
+                continue
+            slot_key = "AppLogo" if is_logo(kind) else kind
+            if slot_key in used_slots:
+                self.notify("Image 1 and Image 2 cannot use the same image type.", "error")
+                return
+            if not Path(path).is_file():
+                self.notify(f"{label} not found: {path}", "error")
+                return
+            used_slots.add(slot_key)
+            images.append((label, path, kind, slot["crop"]))
 
-        err = self._attach_images(toast)
-        if err:
-            QMessageBox.warning(self, WINDOW_TITLE, err)
-            self._set_status(f"Error: {err}")
+        try:
+            toast = Toast()
+            toast.text_fields = [title, body]
+
+            for label, path, kind, box in images:
+                image_path = self.save_for_toast(path, kind, box)
+                toast.AddImage(ToastDisplayImage.fromPath(
+                    image_path, position=POSITIONS[kind], altText=label,
+                ))
+
+            for number, edit in enumerate((self.btn1_edit, self.btn2_edit), start=1):
+                text = edit.text().strip()
+                if text:
+                    toast.AddAction(ToastButton(text, arguments=f"action={number}"))
+
+            toast.on_activated = self.on_activated
+            toast.on_dismissed = lambda _: self.bus.status.emit("Toast dismissed.", "info")
+            toast.on_failed = lambda ev: self.bus.status.emit(f"Toast failed: {ev}", "error")
+
+            toaster = InteractableWindowsToaster(source, app_id)
+            # Keep references alive so clicks on the toast are still handled.
+            self._toaster = toaster
+            self._toast = toast
+            toaster.show_toast(toast)
+        except Exception as exc:
+            self.notify(f"Toast failed: {exc}", "error")
             return
 
-        self._attach_buttons(toast)
-        toaster.show_toast(toast)
-        self._set_status(f"Sent as '{app_name}'  [{app_id}]")
+        self.notify(f"Sent toast as '{source}' using AppID '{app_id}'.", "success")
 
-    def _handle_activated(self, event):
-        if event is None:
-            self._status_signal.emit("Toast clicked.")
-            return
-        reply = None
-        if hasattr(event, "inputs") and event.inputs:
-            reply = event.inputs.get(self.REPLY_ID, "").strip()
-        if reply:
-            self._reply_signal.emit(reply)
-        elif event.arguments:
-            self._status_signal.emit(f"Action clicked: {event.arguments}")
-        else:
-            self._status_signal.emit("Toast clicked.")
+    def notify(self, message, level="info"):
+        titles = {"success": "Sent", "error": "Error", "info": "Info"}
+        show = {
+            "success": InfoBar.success,
+            "error": InfoBar.error,
+            "info": InfoBar.info,
+        }.get(level, InfoBar.info)
+        show(
+            title=titles.get(level, "Info"),
+            content=message,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=4000,
+            parent=self,
+        )
 
-    def _show_reply_dialog(self, text: str):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Reply received")
-        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
-        dlg.setMinimumWidth(340)
-        vl = QVBoxLayout(dlg)
 
-        vl.addWidget(QLabel("Reply:"))
-        te = QTextEdit(text)
-        te.setReadOnly(True)
-        te.setFixedHeight(80)
-        vl.addWidget(te)
-
-        br = QHBoxLayout()
-        br.addStretch()
-        copy_btn  = QPushButton("Copy")
-        close_btn = QPushButton("Close")
-
-        def _copy():
-            QApplication.clipboard().setText(text)
-            copy_btn.setText("Copied!")
-
-        copy_btn.clicked.connect(_copy)
-        close_btn.clicked.connect(dlg.accept)
-        br.addWidget(copy_btn)
-        br.addWidget(close_btn)
-        vl.addLayout(br)
-
-        dlg.show()
-        self._set_status(
-            f"Reply: {text[:60]}" + ("\u2026" if len(text) > 60 else ""))
-
-def main() -> int:
-    _check_build()
+def main():
     app = QApplication(sys.argv)
-    app.setStyleSheet(WIN2K_QSS)
-
-    icon = QIcon(resources_path("toast.ico"))
-    app.setWindowIcon(icon)
-
-    frame = ToastFrame()
-    frame.setWindowIcon(icon)
-    frame.show()
-    return app.exec()
+    # Setting the icon on the application (not the window) gives the taskbar icon.
+    if ICON_PATH.exists():
+        app.setWindowIcon(QIcon(str(ICON_PATH)))
+    setTheme(Theme.AUTO)
+    window = ToastWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
